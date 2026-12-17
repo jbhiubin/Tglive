@@ -8,13 +8,18 @@ on:
         required: false
         default: ''
       duration_seconds:
-        description: 'Optional test duration in seconds (leave empty for full stream up to timeout)'
+        description: 'Test duration in seconds (leave blank for full stream up to 6h limit)'
         required: false
-        default: '120'
+        default: ''
+      loop_video:
+        description: 'Loop video continuously? (true / false)'
+        required: false
+        default: 'false'
 
 jobs:
   stream:
     runs-on: ubuntu-latest
+    # GitHub Actions maximum job runtime is 6 hours (360 minutes)
     timeout-minutes: 350
 
     steps:
@@ -28,46 +33,61 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg curl
 
-      - name: Prepare and Stream to Telegram
+      - name: Validate Secret and Prepare Video
         env:
           RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
           STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
           INPUT_URL: ${{ github.event.inputs.video_url }}
           DURATION_SEC: ${{ github.event.inputs.duration_seconds }}
+          LOOP_VIDEO: ${{ github.event.inputs.loop_video }}
         run: |
           set -e
 
+          # 1. Verify stream key exists
           if [ -z "$STREAM_KEY" ]; then
-            echo "Error: TELEGRAM_STREAM_KEY secret is missing or empty."
+            echo "ERROR: TELEGRAM_STREAM_KEY secret is missing or empty."
             exit 1
           fi
+          echo "Stream key loaded (length: ${#STREAM_KEY})"
 
+          # 2. Prepare video source (URL download or local repo file)
           SOURCE="${INPUT_URL:-video.mp4}"
           LOCAL_FILE="input_video.mkv"
 
           if [[ "$SOURCE" == http://* || "$SOURCE" == https://* ]]; then
-            echo "Downloading from URL..."
+            echo "Downloading video from URL with retry/backoff..."
             curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors \
               -A "Mozilla/5.0" \
               -o "$LOCAL_FILE" "$SOURCE"
           else
             if [ ! -s "$SOURCE" ]; then
-              echo "Error: Local file '$SOURCE' does not exist or is empty."
+              echo "ERROR: Local file '$SOURCE' does not exist or is empty."
               exit 1
             fi
             LOCAL_FILE="$SOURCE"
           fi
 
+          # 3. Verify downloaded file size and streams
+          echo "File size:"
           ls -lh "$LOCAL_FILE"
+          echo "Inspecting media streams with ffprobe..."
+          ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
+
+          # 4. Build optional FFmpeg flags
+          LOOP_ARGS=()
+          if [ "$LOOP_VIDEO" = "true" ]; then
+            LOOP_ARGS=(-stream_loop -1)
+          fi
 
           DURATION_ARGS=()
           if [ -n "$DURATION_SEC" ]; then
             DURATION_ARGS=(-t "$DURATION_SEC")
           fi
 
-          echo "Starting RTMP stream to Telegram..."
+          # 5. Start streaming to Telegram
+          echo "Connecting to ${RTMP_URL}..."
           ffmpeg -hide_banner -loglevel info -stats -stats_period 5 \
-            -fflags +genpts -re -i "$LOCAL_FILE" \
+            -fflags +genpts -re "${LOOP_ARGS[@]}" -i "$LOCAL_FILE" \
             "${DURATION_ARGS[@]}" \
             -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
             -r 30 -fps_mode cfr -g 60 -keyint_min 60 -sc_threshold 0 \
