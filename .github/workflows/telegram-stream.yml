@@ -1,69 +1,58 @@
-name: Telegram Live Stream
+name: Stream Video to Telegram Channel
 
 on:
   workflow_dispatch:
     inputs:
-      seedr_url:
-        description: 'Direct Seedr download URL'
-        required: true
-        default: ''
-      duration_seconds:
-        description: 'Optional duration in seconds (blank = full stream)'
+      loop_video:
+        description: "Loop input video continuously until timeout"
         required: false
-        default: ''
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
-  stream:
+  stream-to-telegram:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 120 # Adjust as needed (hard max on GitHub-hosted runners is 360 min / 6 hrs)
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install FFmpeg and curl
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg curl
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Stream Seedr Video at 1000kbps
+      - name: Push stream at 1x speed to Telegram RTMP
         env:
-          RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
-          STREAM_KEY: "${{ secrets.TELEGRAM_STREAM_KEY }}"
-          FALLBACK_KEY: "2188507524:5C4Cg8CYdhd3VjCBuUOAnQ"
-          SEEDR_URL: ${{ github.event.inputs.seedr_url }}
-          DURATION_SEC: ${{ github.event.inputs.duration_seconds }}
+          RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
+          STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
+          LOOP_VIDEO: ${{ inputs.loop_video }}
         run: |
-          set -uo pipefail
-          mkdir -p logs
-          KEY="${STREAM_KEY:-$FALLBACK_KEY}"
-          FILE="input.mkv"
+          set -euo pipefail
 
-          curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors \
-            -A "Mozilla/5.0" -o "$FILE" "$SEEDR_URL" 2>&1 | tee -a logs/run.log
-          [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "$FILE" ] || { echo "DOWNLOAD_FAILED"; exit 1; }
+          # Support either separate Server URL + Stream Key, or a full URL already in STREAM_KEY
+          if [[ "$STREAM_KEY" == rtmp*://* ]]; then
+            TARGET_URL="$STREAM_KEY"
+          else
+            CLEAN_URL="${RTMP_URL%/}"
+            TARGET_URL="${CLEAN_URL}/${STREAM_KEY}"
+          fi
 
-          DUR=()
-          [ -n "$DURATION_SEC" ] && DUR=(-t "$DURATION_SEC")
+          LOOP_ARGS=()
+          if [[ "$LOOP_VIDEO" == "true" ]]; then
+            LOOP_ARGS=(-stream_loop -1)
+          fi
 
-          ffmpeg -hide_banner -loglevel info -stats -stats_period 2 \
-            -fflags nobuffer+genpts -flags low_delay \
-            -re -i "$FILE" "${DUR[@]}" \
-            -vf "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
-            -r 30 -fps_mode cfr -g 60 -keyint_min 60 -sc_threshold 0 \
-            -c:v libx264 -profile:v baseline -level 3.1 -preset ultrafast -tune zerolatency \
-            -b:v 1000k -maxrate 1000k -bufsize 1000k \
-            -c:a aac -b:a 96k -ac 2 -ar 44100 \
-            -flvflags no_duration_filesize -flush_packets 1 \
-            -f flv "${RTMP_URL}${KEY}" 2>&1 | tee -a logs/run.log
-          exit "${PIPESTATUS[0]}"
-
-      - name: Show Tail on Exit
-        if: always()
-        run: tail -n 30 logs/run.log 2>/dev/null || true
-
-      - name: Upload Logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: telegram-stream-logs
-          path: logs/
-          if-no-files-found: ignore
-          
+          ffmpeg -hide_banner -loglevel warning \
+            "${LOOP_ARGS[@]}" \
+            -re \
+            -i "media/input.mp4" \
+            -c:v libx264 -preset veryfast -tune zerolatency \
+            -pix_fmt yuv420p \
+            -b:v 2500k -maxrate 2500k -bufsize 5000k \
+            -g 60 -keyint_min 60 \
+            -c:a aac -b:a 128k -ac 2 -ar 44100 \
+            -f flv "$TARGET_URL"
+            
