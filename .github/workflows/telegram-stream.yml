@@ -15,6 +15,10 @@ on:
         description: 'Loop video continuously? (true / false)'
         required: false
         default: 'false'
+      run_server_check:
+        description: 'Run DNS, TLS, and 5s testsrc check first? (true / false)'
+        required: false
+        default: 'true'
 
 jobs:
   stream:
@@ -33,24 +37,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg curl
 
-      - name: Validate Secret and Prepare Video
+      - name: Check Server and Stream to Telegram
         env:
           RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
-          STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
+          STREAM_KEY: "${{ secrets.TELEGRAM_STREAM_KEY }}"
+          FALLBACK_STREAM_KEY: "2188507524:5C4Cg8CYdhd3VjCBuUOAnQ"
           INPUT_URL: ${{ github.event.inputs.video_url }}
           DURATION_SEC: ${{ github.event.inputs.duration_seconds }}
           LOOP_VIDEO: ${{ github.event.inputs.loop_video }}
+          RUN_CHECK: ${{ github.event.inputs.run_server_check }}
         run: |
           set -e
 
-          # 1. Verify stream key exists
-          if [ -z "$STREAM_KEY" ]; then
-            echo "ERROR: TELEGRAM_STREAM_KEY secret is missing or empty."
+          ACTIVE_KEY="${STREAM_KEY:-$FALLBACK_STREAM_KEY}"
+          if [ -z "$ACTIVE_KEY" ]; then
+            echo "ERROR: No stream key available."
             exit 1
           fi
-          echo "Stream key loaded (length: ${#STREAM_KEY})"
+          echo "Using RTMP server: $RTMP_URL (key length: ${#ACTIVE_KEY})"
 
-          # 2. Prepare video source (URL download or local repo file)
+          if [ "$RUN_CHECK" = "true" ]; then
+            HOST=$(echo "$RTMP_URL" | sed -E 's|^rtmps?://([^/]+)/.*|\1|')
+            echo "=== Checking DNS & TLS for $HOST ==="
+            getent ahosts "$HOST" || true
+            timeout 10 openssl s_client -connect "${HOST}:443" -servername "$HOST" -brief </dev/null || true
+
+            echo "=== Running 5-second RTMP test pattern ==="
+            ffmpeg -hide_banner -loglevel verbose -t 5 \
+              -f lavfi -i testsrc=size=640x360:rate=15 \
+              -f lavfi -i sine=frequency=1000:sample_rate=44100 \
+              -c:v libx264 -preset ultrafast -b:v 800k -pix_fmt yuv420p -g 30 \
+              -c:a aac -b:a 96k -ac 2 \
+              -f flv "${RTMP_URL}${ACTIVE_KEY}"
+          fi
+
           SOURCE="${INPUT_URL:-video.mp4}"
           LOCAL_FILE="input_video.mkv"
 
@@ -67,13 +87,11 @@ jobs:
             LOCAL_FILE="$SOURCE"
           fi
 
-          # 3. Verify downloaded file size and streams
           echo "File size:"
           ls -lh "$LOCAL_FILE"
           echo "Inspecting media streams with ffprobe..."
           ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
 
-          # 4. Build optional FFmpeg flags
           LOOP_ARGS=()
           if [ "$LOOP_VIDEO" = "true" ]; then
             LOOP_ARGS=(-stream_loop -1)
@@ -84,8 +102,7 @@ jobs:
             DURATION_ARGS=(-t "$DURATION_SEC")
           fi
 
-          # 5. Start streaming to Telegram
-          echo "Connecting to ${RTMP_URL}..."
+          echo "Starting RTMP stream to ${RTMP_URL}..."
           ffmpeg -hide_banner -loglevel info -stats -stats_period 5 \
             -fflags +genpts -re "${LOOP_ARGS[@]}" -i "$LOCAL_FILE" \
             "${DURATION_ARGS[@]}" \
@@ -96,5 +113,5 @@ jobs:
             -avoid_negative_ts make_zero \
             -c:a aac -b:a 128k -ac 2 -ar 48000 \
             -flvflags no_duration_filesize \
-            -f flv "${RTMP_URL}${STREAM_KEY}"
+            -f flv "${RTMP_URL}${ACTIVE_KEY}"
             
