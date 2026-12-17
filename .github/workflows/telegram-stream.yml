@@ -1,0 +1,36 @@
+name: Telegram Live Stream
+
+on:
+  workflow_dispatch: # Allows you to trigger the stream manually from the Actions tab
+    inputs:
+      video_url:
+        description: 'Direct URL to the video file (or leave empty to use a file in the repo)'
+        required: false
+        default: 'video.mp4'
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    # GitHub Actions jobs can run for a maximum of 6 hours (360 minutes)
+    timeout-minutes: 350 
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Start Streaming to Telegram
+        env:
+          RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
+          STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
+          VIDEO_SOURCE: ${{ github.event.inputs.video_url }}
+        run: |
+          ffmpeg -re -stream_loop -1 -i "$VIDEO_SOURCE" \
+            -c:v libx264 -preset veryfast -maxrate 3000k -bufsize 6000k \
+            -pix_fmt yuv420p -g 60 -c:a aac -b:a 128k -ar 44100 \
+            -f flv "${RTMP_URL}${STREAM_KEY}"
+            
