@@ -1,10 +1,14 @@
-name: Stream Video to Telegram Channel
+name: Stream Seedr Video to Telegram Channel
 
 on:
   workflow_dispatch:
     inputs:
+      seedr_url:
+        description: "Paste your direct Seedr video URL here"
+        required: true
+        type: string
       loop_video:
-        description: "Loop input video continuously until timeout"
+        description: "Loop video continuously until timeout"
         required: false
         default: "false"
         type: choice
@@ -15,24 +19,22 @@ on:
 jobs:
   stream-to-telegram:
     runs-on: ubuntu-latest
-    timeout-minutes: 120 # Adjust as needed (hard max on GitHub-hosted runners is 360 min / 6 hrs)
+    timeout-minutes: 120
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Push stream at 1x speed to Telegram RTMP
+      - name: Push Seedr stream at 1x speed to Telegram RTMP
         env:
           RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
           STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
+          # Uses the input box if provided, otherwise falls back to the SEEDR_URL secret
+          INPUT_URL: ${{ inputs.seedr_url || secrets.SEEDR_URL }}
           LOOP_VIDEO: ${{ inputs.loop_video }}
         run: |
           set -euo pipefail
 
-          # Support either separate Server URL + Stream Key, or a full URL already in STREAM_KEY
           if [[ "$STREAM_KEY" == rtmp*://* ]]; then
             TARGET_URL="$STREAM_KEY"
           else
@@ -46,9 +48,10 @@ jobs:
           fi
 
           ffmpeg -hide_banner -loglevel warning \
+            -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
             "${LOOP_ARGS[@]}" \
             -re \
-            -i "media/input.mp4" \
+            -i "$INPUT_URL" \
             -c:v libx264 -preset veryfast -tune zerolatency \
             -pix_fmt yuv420p \
             -b:v 2500k -maxrate 2500k -bufsize 5000k \
