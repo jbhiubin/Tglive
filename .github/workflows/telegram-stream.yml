@@ -1,22 +1,23 @@
 name: Telegram Live Stream
 
 on:
-  workflow_dispatch: # Allows you to trigger the stream manually from the Actions tab
+  workflow_dispatch:
     inputs:
       video_url:
-        description: 'Direct URL to the video file (or leave empty to use a file in the repo)'
+        description: 'Direct URL to video (.mp4 / .m3u8) or leave blank for video.mp4 in repo'
         required: false
-        default: 'video.mp4'
+        default: ''
 
 jobs:
   stream:
     runs-on: ubuntu-latest
-    # GitHub Actions jobs can run for a maximum of 6 hours (360 minutes)
-    timeout-minutes: 350 
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Install FFmpeg
         run: |
@@ -27,9 +28,19 @@ jobs:
         env:
           RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
           STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
-          VIDEO_SOURCE: ${{ github.event.inputs.video_url }}
+          INPUT_URL: ${{ github.event.inputs.video_url }}
         run: |
-          ffmpeg -re -stream_loop -1 -i "$VIDEO_SOURCE" \
+          SOURCE="${INPUT_URL:-video.mp4}"
+          echo "Using video source: $SOURCE"
+
+          if [[ "$SOURCE" != http://* && "$SOURCE" != https://* ]]; then
+            if [ ! -s "$SOURCE" ]; then
+              echo "Error: Local file '$SOURCE' does not exist or is empty."
+              exit 1
+            fi
+          fi
+
+          ffmpeg -hide_banner -loglevel info -re -stream_loop -1 -i "$SOURCE" \
             -c:v libx264 -preset veryfast -maxrate 3000k -bufsize 6000k \
             -pix_fmt yuv420p -g 60 -c:a aac -b:a 128k -ar 44100 \
             -f flv "${RTMP_URL}${STREAM_KEY}"
