@@ -7,10 +7,6 @@ on:
         description: "Direct Seedr video URL"
         required: true
         type: string
-      stream_key:
-        description: "Telegram stream key"
-        required: true
-        type: string
       duration:
         description: "Duration in seconds (0 = full video)"
         required: false
@@ -27,15 +23,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Stream Seedr URL to Telegram
+        env:
+          SEEDR_URL: ${{ inputs.seedr_url }}
+          DURATION: ${{ inputs.duration }}
+          SERVER_URL: "rtmps://dc5-1.rtmp.t.me/s/"
+          STREAM_KEY: "5954226902:SS0SkP3tt4AnQsDKXmiAXA"
         run: |
           TIME_FLAG=""
-          if [ "${{ inputs.duration }}" != "0" ] && [ -n "${{ inputs.duration }}" ]; then
-            TIME_FLAG="-t ${{ inputs.duration }}"
+          if [ "$DURATION" != "0" ] && [ -n "$DURATION" ]; then
+            TIME_FLAG="-t $DURATION"
           fi
 
-          ffmpeg -re -i "${{ inputs.seedr_url }}" $TIME_FLAG \
+          ffmpeg -re -i "$SEEDR_URL" $TIME_FLAG \
             -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
             -pix_fmt yuv420p -g 60 \
             -c:a aac -b:a 128k -ar 44100 \
-            -f flv "rtmps://dc5-1.rtmp.t.me/s/${{ inputs.stream_key }}"
+            -f flv "${SERVER_URL}${STREAM_KEY}"
             
