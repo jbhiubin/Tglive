@@ -4,11 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       seedr_url:
-        description: "Paste your direct Seedr video URL here"
-        required: true
+        description: "Direct Seedr video URL (leave blank to use SEEDR_URL secret)"
+        required: false
         type: string
       loop_video:
         description: "Loop video continuously until timeout"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      copy_video:
+        description: "Use stream copy (-c:v copy) instead of re-encoding"
         required: false
         default: "false"
         type: choice
@@ -29,17 +37,33 @@ jobs:
         env:
           RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
           STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
-          # Uses the input box if provided, otherwise falls back to the SEEDR_URL secret
-          INPUT_URL: ${{ inputs.seedr_url || secrets.SEEDR_URL }}
+          SEEDR_SECRET: ${{ secrets.SEEDR_URL }}
+          SEEDR_INPUT: ${{ inputs.seedr_url }}
           LOOP_VIDEO: ${{ inputs.loop_video }}
+          COPY_VIDEO: ${{ inputs.copy_video }}
         run: |
           set -euo pipefail
 
-          if [[ "$STREAM_KEY" == rtmp*://* ]]; then
+          INPUT_URL="${SEEDR_INPUT:-$SEEDR_SECRET}"
+          if [[ -z "$INPUT_URL" ]]; then
+            echo "Error: Provide a Seedr URL via workflow input or SEEDR_URL secret."
+            exit 1
+          fi
+
+          if [[ "$STREAM_KEY" == rtmp://* || "$STREAM_KEY" == rtmps://* ]]; then
             TARGET_URL="$STREAM_KEY"
           else
+            if [[ -z "$RTMP_URL" || -z "$STREAM_KEY" ]]; then
+              echo "Error: TELEGRAM_RTMP_URL or TELEGRAM_STREAM_KEY is empty."
+              exit 1
+            fi
             CLEAN_URL="${RTMP_URL%/}"
             TARGET_URL="${CLEAN_URL}/${STREAM_KEY}"
+          fi
+
+          if [[ "$TARGET_URL" != rtmp://* && "$TARGET_URL" != rtmps://* ]]; then
+            echo "Error: TARGET_URL does not start with rtmp:// or rtmps://."
+            exit 1
           fi
 
           LOOP_ARGS=()
@@ -47,15 +71,25 @@ jobs:
             LOOP_ARGS=(-stream_loop -1)
           fi
 
-          ffmpeg -hide_banner -loglevel warning \
+          if [[ "$COPY_VIDEO" == "true" ]]; then
+            VIDEO_ARGS=(-c:v copy)
+          else
+            VIDEO_ARGS=(
+              -c:v libx264 -preset veryfast -tune zerolatency
+              -pix_fmt yuv420p
+              -b:v 1800k -maxrate 1800k -bufsize 3600k
+              -g 60 -keyint_min 60
+            )
+          fi
+
+          ffmpeg -hide_banner -loglevel info \
+            -fflags +genpts -avoid_negative_ts make_zero \
             -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
             "${LOOP_ARGS[@]}" \
             -re \
             -i "$INPUT_URL" \
-            -c:v libx264 -preset veryfast -tune zerolatency \
-            -pix_fmt yuv420p \
-            -b:v 2500k -maxrate 2500k -bufsize 5000k \
-            -g 60 -keyint_min 60 \
+            "${VIDEO_ARGS[@]}" \
             -c:a aac -b:a 128k -ac 2 -ar 44100 \
+            -flush_packets 1 \
             -f flv "$TARGET_URL"
             
