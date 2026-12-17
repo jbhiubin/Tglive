@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg curl
 
-      - name: Check Server and Stream to Telegram
+      - name: Prepare Media and Stream to Telegram
         env:
           RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
           STREAM_KEY: "${{ secrets.TELEGRAM_STREAM_KEY }}"
@@ -47,50 +47,64 @@ jobs:
           LOOP_VIDEO: ${{ github.event.inputs.loop_video }}
           RUN_CHECK: ${{ github.event.inputs.run_server_check }}
         run: |
-          set -e
+          set -uo pipefail
+          mkdir -p logs
 
           ACTIVE_KEY="${STREAM_KEY:-$FALLBACK_STREAM_KEY}"
           if [ -z "$ACTIVE_KEY" ]; then
-            echo "ERROR: No stream key available."
+            echo "ERROR: No stream key available." | tee -a logs/error_summary.log
             exit 1
           fi
-          echo "Using RTMP server: $RTMP_URL (key length: ${#ACTIVE_KEY})"
+          echo "Using RTMP server: $RTMP_URL (key length: ${#ACTIVE_KEY})" | tee logs/setup.log
 
           if [ "$RUN_CHECK" = "true" ]; then
             HOST=$(echo "$RTMP_URL" | sed -E 's|^rtmps?://([^/]+)/.*|\1|')
-            echo "=== Checking DNS & TLS for $HOST ==="
-            getent ahosts "$HOST" || true
-            timeout 10 openssl s_client -connect "${HOST}:443" -servername "$HOST" -brief </dev/null || true
+            {
+              echo "=== Checking DNS & TLS for $HOST ==="
+              getent ahosts "$HOST" || echo "WARN: DNS lookup failed for $HOST"
+              timeout 10 openssl s_client -connect "${HOST}:443" -servername "$HOST" -brief </dev/null || echo "WARN: TLS handshake failed or timed out"
 
-            echo "=== Running 5-second RTMP test pattern ==="
-            ffmpeg -hide_banner -loglevel verbose -t 5 \
-              -f lavfi -i testsrc=size=640x360:rate=15 \
-              -f lavfi -i sine=frequency=1000:sample_rate=44100 \
-              -c:v libx264 -preset ultrafast -b:v 800k -pix_fmt yuv420p -g 30 \
-              -c:a aac -b:a 96k -ac 2 \
-              -f flv "${RTMP_URL}${ACTIVE_KEY}"
+              echo "=== Running 5-second low-latency RTMP test pattern ==="
+              ffmpeg -hide_banner -loglevel info -fflags nobuffer -flags low_delay -re -t 5 \
+                -f lavfi -i testsrc=size=1280x720:rate=30 \
+                -f lavfi -i sine=frequency=1000:sample_rate=44100 \
+                -vf "format=yuv420p" \
+                -r 30 -fps_mode cfr -g 30 -keyint_min 30 -sc_threshold 0 \
+                -c:v libx264 -profile:v baseline -level 3.1 -preset ultrafast -tune zerolatency \
+                -b:v 2000k -maxrate 2000k -bufsize 1000k \
+                -c:a aac -b:a 128k -ac 2 -ar 44100 \
+                -flvflags no_duration_filesize -flush_packets 1 \
+                -f flv "${RTMP_URL}${ACTIVE_KEY}"
+            } 2>&1 | tee logs/server_check.log
           fi
 
           SOURCE="${INPUT_URL:-video.mp4}"
           LOCAL_FILE="input_video.mkv"
 
           if [[ "$SOURCE" == http://* || "$SOURCE" == https://* ]]; then
-            echo "Downloading video from URL with retry/backoff..."
+            echo "Downloading video from URL with retry/backoff..." | tee logs/download.log
             curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors \
               -A "Mozilla/5.0" \
-              -o "$LOCAL_FILE" "$SOURCE"
+              -o "$LOCAL_FILE" "$SOURCE" 2>&1 | tee -a logs/download.log
+            CURL_EXIT=${PIPESTATUS[0]}
+            if [ "$CURL_EXIT" -ne 0 ]; then
+              echo "ERROR: Download failed with exit code $CURL_EXIT" | tee -a logs/download.log
+              exit "$CURL_EXIT"
+            fi
           else
             if [ ! -s "$SOURCE" ]; then
-              echo "ERROR: Local file '$SOURCE' does not exist or is empty."
+              echo "ERROR: Local file '$SOURCE' does not exist or is empty." | tee -a logs/download.log
               exit 1
             fi
             LOCAL_FILE="$SOURCE"
           fi
 
-          echo "File size:"
-          ls -lh "$LOCAL_FILE"
-          echo "Inspecting media streams with ffprobe..."
-          ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
+          {
+            echo "File size:"
+            ls -lh "$LOCAL_FILE"
+            echo "Inspecting media streams with ffprobe..."
+            ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
+          } 2>&1 | tee logs/media_info.log
 
           LOOP_ARGS=()
           if [ "$LOOP_VIDEO" = "true" ]; then
@@ -102,16 +116,83 @@ jobs:
             DURATION_ARGS=(-t "$DURATION_SEC")
           fi
 
-          echo "Starting RTMP stream to ${RTMP_URL}..."
-          ffmpeg -hide_banner -loglevel info -stats -stats_period 5 \
-            -fflags +genpts -re "${LOOP_ARGS[@]}" -i "$LOCAL_FILE" \
-            "${DURATION_ARGS[@]}" \
-            -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
-            -r 30 -fps_mode cfr -g 60 -keyint_min 60 -sc_threshold 0 \
-            -c:v libx264 -profile:v high -preset veryfast -tune zerolatency \
-            -b:v 2500k -maxrate 2500k -bufsize 5000k \
-            -avoid_negative_ts make_zero \
-            -c:a aac -b:a 128k -ac 2 -ar 48000 \
-            -flvflags no_duration_filesize \
-            -f flv "${RTMP_URL}${ACTIVE_KEY}"
-            
+          # Failover encoding ladder (720p -> 480p -> 360p) with instant start flags
+          PROFILES=(
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p|2000k|1000k"
+            "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,format=yuv420p|1500k|750k"
+            "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=yuv420p|800k|400k"
+          )
+
+          LAST_EXIT=1
+          ATTEMPT=0
+          MAX_ATTEMPTS=6
+
+          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            IDX=$(( (ATTEMPT - 1) % ${#PROFILES[@]} ))
+            IFS='|' read -r VF_CHAIN BITRATE BUFSIZE <<< "${PROFILES[$IDX]}"
+
+            {
+              echo "=== Stream Attempt $ATTEMPT/$MAX_ATTEMPTS | bitrate=$BITRATE | bufsize=$BUFSIZE ==="
+              echo "Start time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            } 2>&1 | tee -a logs/attempts.log logs/ffmpeg_stream.log
+
+            ffmpeg -hide_banner -loglevel info -stats -stats_period 2 \
+              -fflags nobuffer+genpts -flags low_delay \
+              -re "${LOOP_ARGS[@]}" -i "$LOCAL_FILE" \
+              "${DURATION_ARGS[@]}" \
+              -vf "$VF_CHAIN" \
+              -r 30 -fps_mode cfr -g 30 -keyint_min 30 -sc_threshold 0 \
+              -c:v libx264 -profile:v baseline -level 3.1 -preset ultrafast -tune zerolatency \
+              -b:v "$BITRATE" -maxrate "$BITRATE" -bufsize "$BUFSIZE" \
+              -avoid_negative_ts make_zero \
+              -c:a aac -b:a 128k -ac 2 -ar 44100 \
+              -flvflags no_duration_filesize -flush_packets 1 \
+              -f flv "${RTMP_URL}${ACTIVE_KEY}" 2>&1 | tee -a logs/ffmpeg_stream.log
+
+            LAST_EXIT=${PIPESTATUS[0]}
+            echo "Attempt $ATTEMPT exited with code $LAST_EXIT at $(date -u '+%Y-%m-%d %H:%M:%S UTC')" | tee -a logs/attempts.log logs/ffmpeg_stream.log
+
+            if [ "$LAST_EXIT" -eq 0 ]; then
+              break
+            fi
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              SLEEP_SEC=$((ATTEMPT * 5))
+              echo "Retrying in ${SLEEP_SEC}s with fallback profile..." | tee -a logs/ffmpeg_stream.log
+              sleep "$SLEEP_SEC"
+            fi
+          done
+
+          exit "$LAST_EXIT"
+
+      - name: Analyze Logs for Common Errors
+        if: always()
+        run: |
+          echo "=== Log Check Summary ==="
+          if [ ! -d logs ]; then
+            echo "No logs directory found."
+            exit 0
+          fi
+
+          PATTERN="HTTP error|429 Too Many|403 Forbidden|404 Not Found|Connection refused|Connection timed out|Connection reset|Broken pipe|I/O error|Input/output error|Invalid data|Could not open encoder|Conversion failed|File ended prematurely|Operation not permitted|No such file|ERROR:|WARN:"
+
+          if grep -rnE "$PATTERN" logs/ > logs/error_summary.log; then
+            echo "Issues detected in logs:"
+            cat logs/error_summary.log
+          else
+            echo "No common error patterns matched in logs/." | tee logs/error_summary.log
+          fi
+
+          echo ""
+          echo "=== Last 25 Lines of Stream Log ==="
+          tail -n 25 logs/ffmpeg_stream.log 2>/dev/null || echo "ffmpeg_stream.log not created."
+
+      - name: Upload Stream Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-stream-logs
+          path: logs/
+          if-no-files-found: ignore
+          
