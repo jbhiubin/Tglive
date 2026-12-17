@@ -7,6 +7,10 @@ on:
         description: 'Direct video URL (.mp4 / .mkv / .m3u8) or leave blank for video.mp4 in repo'
         required: false
         default: ''
+      duration_seconds:
+        description: 'Optional test duration in seconds (leave empty for full stream up to timeout)'
+        required: false
+        default: ''
 
 jobs:
   stream:
@@ -29,8 +33,15 @@ jobs:
           RTMP_URL: "rtmps://dc5-1.rtmp.t.me/s/"
           STREAM_KEY: ${{ secrets.TELEGRAM_STREAM_KEY }}
           INPUT_URL: ${{ github.event.inputs.video_url }}
+          DURATION_SEC: ${{ github.event.inputs.duration_seconds }}
         run: |
           set -e
+
+          if [ -z "$STREAM_KEY" ]; then
+            echo "Error: TELEGRAM_STREAM_KEY secret is missing or empty."
+            exit 1
+          fi
+
           SOURCE="${INPUT_URL:-video.mp4}"
           LOCAL_FILE="input_video.mkv"
 
@@ -47,9 +58,25 @@ jobs:
             LOCAL_FILE="$SOURCE"
           fi
 
+          echo "Downloaded file size:"
           ls -lh "$LOCAL_FILE"
-          ffmpeg -hide_banner -loglevel warning -re -stream_loop -1 -i "$LOCAL_FILE" \
-            -c:v libx264 -preset veryfast -maxrate 3000k -bufsize 6000k \
-            -pix_fmt yuv420p -g 60 -c:a aac -b:a 128k -ar 44100 \
+
+          echo "Checking media container and streams..."
+          ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
+
+          DURATION_ARGS=()
+          if [ -n "$DURATION_SEC" ]; then
+            DURATION_ARGS=(-t "$DURATION_SEC")
+          fi
+
+          echo "Starting RTMP stream to Telegram..."
+          ffmpeg -hide_banner -loglevel info -stats -stats_period 5 \
+            -fflags +genpts -re -stream_loop -1 -i "$LOCAL_FILE" \
+            "${DURATION_ARGS[@]}" \
+            -vf "scale=-2:720,format=yuv420p" -r 30 \
+            -c:v libx264 -preset ultrafast -tune zerolatency \
+            -maxrate 2500k -bufsize 5000k -g 60 \
+            -avoid_negative_ts make_zero \
+            -c:a aac -b:a 128k -ar 44100 \
             -f flv "${RTMP_URL}${STREAM_KEY}"
             
