@@ -7,10 +7,23 @@ on:
         description: "Direct Seedr video URL"
         required: true
         type: string
+      mode:
+        description: "Push mode (cfr = frame-by-frame encode, copy = exact original frames)"
+        required: false
+        default: "cfr"
+        type: choice
+        options:
+          - cfr
+          - copy
+      fps:
+        description: "Output FPS (used in cfr mode)"
+        required: false
+        default: "30"
+        type: string
       duration:
         description: "Duration in seconds (0 = full video)"
         required: false
-        default: "60"
+        default: "0"
         type: string
 
 jobs:
@@ -22,9 +35,11 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Stream Seedr URL to Telegram
+      - name: Push Seedr URL Frame-by-Frame to Telegram
         env:
           SEEDR_URL: ${{ inputs.seedr_url }}
+          MODE: ${{ inputs.mode }}
+          FPS: ${{ inputs.fps }}
           DURATION: ${{ inputs.duration }}
           SERVER_URL: "rtmps://dc5-1.rtmp.t.me/s/"
           STREAM_KEY: "5954226902:SS0SkP3tt4AnQsDKXmiAXA"
@@ -34,9 +49,24 @@ jobs:
             TIME_FLAG="-t $DURATION"
           fi
 
-          ffmpeg -re -i "$SEEDR_URL" $TIME_FLAG \
-            -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
-            -pix_fmt yuv420p -g 60 \
-            -c:a aac -b:a 128k -ar 44100 \
-            -f flv "${SERVER_URL}${STREAM_KEY}"
-            
+          GOP=$((FPS * 2))
+
+          if [ "$MODE" = "copy" ]; then
+            ffmpeg -re -fflags +genpts \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -i "$SEEDR_URL" $TIME_FLAG \
+              -c copy -flvflags no_duration_filesize \
+              -f flv "${SERVER_URL}${STREAM_KEY}"
+          else
+            ffmpeg -re -fflags +genpts \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -i "$SEEDR_URL" $TIME_FLAG \
+              -fps_mode cfr -r "$FPS" \
+              -c:v libx264 -preset veryfast -tune zerolatency \
+              -b:v 2500k -minrate 2500k -maxrate 2500k -bufsize 5000k \
+              -pix_fmt yuv420p -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
+              -c:a aac -b:a 128k -ar 44100 -ac 2 \
+              -flvflags no_duration_filesize \
+              -f flv "${SERVER_URL}${STREAM_KEY}"
+          fi
+          
