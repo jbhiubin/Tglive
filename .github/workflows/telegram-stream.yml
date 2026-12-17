@@ -10,7 +10,7 @@ on:
       duration_seconds:
         description: 'Optional test duration in seconds (leave empty for full stream up to timeout)'
         required: false
-        default: ''
+        default: '120'
 
 jobs:
   stream:
@@ -58,11 +58,7 @@ jobs:
             LOCAL_FILE="$SOURCE"
           fi
 
-          echo "Downloaded file size:"
           ls -lh "$LOCAL_FILE"
-
-          echo "Checking media container and streams..."
-          ffprobe -v error -show_format -show_streams "$LOCAL_FILE" | head -n 40
 
           DURATION_ARGS=()
           if [ -n "$DURATION_SEC" ]; then
@@ -71,12 +67,14 @@ jobs:
 
           echo "Starting RTMP stream to Telegram..."
           ffmpeg -hide_banner -loglevel info -stats -stats_period 5 \
-            -fflags +genpts -re -stream_loop -1 -i "$LOCAL_FILE" \
+            -fflags +genpts -re -i "$LOCAL_FILE" \
             "${DURATION_ARGS[@]}" \
-            -vf "scale=-2:720,format=yuv420p" -r 30 \
-            -c:v libx264 -preset ultrafast -tune zerolatency \
-            -maxrate 2500k -bufsize 5000k -g 60 \
+            -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+            -r 30 -fps_mode cfr -g 60 -keyint_min 60 -sc_threshold 0 \
+            -c:v libx264 -profile:v high -preset veryfast -tune zerolatency \
+            -b:v 2500k -maxrate 2500k -bufsize 5000k \
             -avoid_negative_ts make_zero \
-            -c:a aac -b:a 128k -ar 44100 \
+            -c:a aac -b:a 128k -ac 2 -ar 48000 \
+            -flvflags no_duration_filesize \
             -f flv "${RTMP_URL}${STREAM_KEY}"
             
